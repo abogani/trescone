@@ -1,0 +1,11 @@
+.nse_depinfo
+.make.state
+bin
+obj
+gmon.out
+core*
+*swp*
+valgrind.log
+tags
+.git
+.gitignore
