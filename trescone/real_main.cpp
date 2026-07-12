@@ -9,88 +9,97 @@
 
 #include "trescone/real_main.h"
 
-// Write cvs tag into the objet file
-const char *TagName = "$Name:  $";
+#include <tango/server/DServerClass.h>
+
+#include <cstdlib>
+#include <iostream>
+#include <new>
+#include <string>
+#include <vector>
 
 namespace Trescone {
 
-vector<DeviceClass<void>*> __deviceclass_list;
-int interrupt_pipefd[2];
-volatile bool interrupted;
+namespace {
 
-const char *bad_alloc_message = "Can't allocate memory to store device object !!!\nExiting";
-const char *corba_exception = "Can't allocate memory to store device object !!!\nExiting";
+// The device classes run() registers, picked up by the DServer factory below.
+std::vector<Tango::DeviceClass*> registered_classes;
 
-void setup(int argc,char *argv[])
+// Tango 10.4 registers device classes through a DServer subclass whose
+// class_factory() adds them, wired to Util via register_dserver_constructor
+// (the old out-of-line Tango::DServer::class_factory definition is gone).
+class DServer : public Tango::DServer
 {
- 	interrupted = false;
- 	bool error = false;
+	public:
+		DServer(Tango::DeviceClass *cl, const std::string &name, const std::string &desc,
+				Tango::DevState state, const std::string &status)
+			: Tango::DServer(cl, name.c_str(), desc.c_str(), state, status.c_str()) {}
 
-	if (pipe((int*)interrupt_pipefd) == -1)
-		cout << "pipe() error!" << endl;
- 
-	try {
-		// Initialise the device server
-		Tango::Util::init(argc,argv);
-	}
-	catch (bad_alloc)
-	{
-		cout << bad_alloc_message << endl;
- 		error = true;
-	}
-	catch (CORBA::Exception &e)
-	{
-		Tango::Except::print_exception(e);
-		cout << corba_exception << endl;
- 		error = true;
-	}
- 	if (error)
- 		exit(EXIT_FAILURE);
+	private:
+		void class_factory() override
+		{
+			for (auto *dc : registered_classes)
+				add_class(dc);
+		}
+};
+
+Tango::DServer *dserver_constructor(Tango::DeviceClass *cl, const std::string &name,
+		const std::string &desc, Tango::DevState state, const std::string &status)
+{
+	return new DServer(cl, name, desc, state, status);
 }
 
-int loop(vector<DeviceClass<void>*> &devclass_list)
+const char *bad_alloc_message = "Can't allocate memory to store device object !!!\nExiting";
+const char *corba_exception   = "A CORBA exception was raised while starting the device server !!!\nExiting";
+
+} // namespace
+
+namespace detail {
+
+void setup(int argc, char *argv[])
 {
-	bool error = false;
+	try {
+		// Initialise the device server.
+		Tango::Util::init(argc, argv);
+		Tango::Util::instance()->register_dserver_constructor(&dserver_constructor);
+		return;
+	}
+	catch (std::bad_alloc &) {
+		std::cout << bad_alloc_message << std::endl;
+	}
+	catch (CORBA::Exception &e) {
+		Tango::Except::print_exception(e);
+		std::cout << corba_exception << std::endl;
+	}
+	exit(EXIT_FAILURE);
+}
 
-	copy(devclass_list.begin(), devclass_list.end(), back_inserter(__deviceclass_list));
+int loop(const std::vector<Tango::DeviceClass*> &devclass_list)
+{
+	registered_classes.insert(registered_classes.end(),
+			devclass_list.begin(), devclass_list.end());
 
-	try
-	{
-		// Create the device server singleton
-		//	which will create everything
+	try {
+		// Create the device server singleton which creates everything.
 		Tango::Util::instance()->server_init(false);
 
-		// Run the endless loop
-		cout << "Ready to accept request" << endl;
+		// Run the endless loop.
+		std::cout << "Ready to accept request" << std::endl;
 		Tango::Util::instance()->server_run();
 		Tango::Util::instance()->server_cleanup();
 	}
-	catch (bad_alloc)
-	{
-		cout << bad_alloc_message << endl;
-		error = true;
+	catch (std::bad_alloc &) {
+		std::cout << bad_alloc_message << std::endl;
+		return EXIT_FAILURE;
 	}
-	catch (CORBA::Exception &e)
-	{
+	catch (CORBA::Exception &e) {
 		Tango::Except::print_exception(e);
-		cout << corba_exception << endl;
-		error = true;
+		std::cout << corba_exception << std::endl;
+		return EXIT_FAILURE;
 	}
 
- 	::close(interrupt_pipefd[0]);
- 	::close(interrupt_pipefd[1]);
-
-	if (error)
-		exit(EXIT_FAILURE);
-	exit(EXIT_SUCCESS);
+	return EXIT_SUCCESS;
 }
+
+} // namespace detail
 
 } // namespace Trescone
-
-void Tango::DServer::class_factory()
-{
-	vector<Trescone::DeviceClass<void>*>::const_iterator cit;
-	for (cit = Trescone::__deviceclass_list.begin(); cit != Trescone::__deviceclass_list.end(); ++cit)
-		add_class((*cit));
-}
-

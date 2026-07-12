@@ -8,17 +8,17 @@
 //
 //=============================================================================
 
-#ifndef _TRESCONE_DEVICE_H
-#define _TRESCONE_DEVICE_H
+#pragma once
 
-#include <tango.h>
-#include "trescone/deviceclass.h"
-#include "trescone/bridge.h"
+#include <tango/tango.h>
 #include "trescone/attribute.h"
 #include "trescone/command.h"
 #include "trescone/logging.h"
 
-#include <devicestate.h>
+#include <functional>
+#include <map>
+#include <set>
+#include <string>
 
 namespace Trescone {
 
@@ -29,61 +29,68 @@ using Tango::AttrDataFormat;
 using Tango::DevFailed;
 using Tango::DispLevel;
 
-#define READ Tango::READ
-#define READ_WITH_WRITE Tango::READ_WITH_WRITE
-#define WRITE Tango::WRITE
-#define READ_WRITE Tango::READ_WRITE
+// Tango constants surface as names (not macros): the call-site is unchanged.
+using Tango::READ;
+using Tango::READ_WITH_WRITE;
+using Tango::WRITE;
+using Tango::READ_WRITE;
 
-#define READ_REQ Tango::READ_REQ
-#define WRITE_REQ Tango::WRITE_REQ
+using Tango::READ_REQ;
+using Tango::WRITE_REQ;
 
-#define FAULT Tango::FAULT
-#define OFF Tango::OFF
-#define ON Tango::ON
-#define MOVING Tango::MOVING
-#define STANDBY Tango::STANDBY
-#define INIT Tango::INIT
-#define ALARM Tango::ALARM
-#define OPEN Tango::OPEN
-#define CLOSE Tango::CLOSE
+using Tango::FAULT;
+using Tango::OFF;
+using Tango::ON;
+using Tango::MOVING;
+using Tango::STANDBY;
+using Tango::INIT;
+using Tango::ALARM;
+using Tango::OPEN;
+using Tango::CLOSE;
 
-#define OPERATOR Tango::OPERATOR
-#define EXPERT Tango::EXPERT
+using Tango::OPERATOR;
+using Tango::EXPERT;
 
-#define not_implemented_yet() not_implemented_yet_impl(__PRETTY__FUNCTION__)\
-
-class _Data
+// Static per-attribute configuration, passed once at add_attribute() time.
+// Every field is optional: a null const char* leaves that Tango property unset.
+// Designated initialisers give named, order-tolerant call sites.
+struct AttrProps
 {
-	public:
-		virtual ~_Data() {}
-		virtual void is_allowed(Tango::AttReqType) {}
-		Attribute *attr;
+	const char *unit        = nullptr;
+	const char *min_value   = nullptr;
+	const char *max_value   = nullptr;
+	const char *format      = nullptr;
+	const char *description = nullptr;
+	DispLevel   level       = OPERATOR;
+	bool        memorized   = false;
 };
 
-class Device;
-template<class C> class Data : public _Data
+// Author-facing helpers that capture the calling function for the error text.
+#define throw_exception(x) throw_exception_impl(x, __PRETTY_FUNCTION__)
+#define not_implemented_yet() not_implemented_yet_impl(__PRETTY_FUNCTION__)
+
+// The single device base class: derives directly from Tango::Device_6Impl and
+// overrides the framework hooks itself.
+class Device : public Tango::Device_6Impl
 {
 	public:
-		Data<C>(Attribute *_attr, C *_dev, void (C::*_fpt)(Tango::AttReqType))
-		: dev(_dev), fpt(_fpt) { attr = _attr; }
-		void is_allowed(Tango::AttReqType t) { (dev->*fpt)(t); }
-		C *dev;
-		void (C::*fpt)(Tango::AttReqType);
-};
+		Device(Tango::DeviceClass*, const char*);
 
-class Device : public Bridge, public Tango::CallBack
-{
-	public:
-		Device(DeviceClass<void>*, const char*);
-		~Device(void);
+		// Tango framework hooks. Public because the framework and the device
+		// factory drive them.
+		void init_device(void) override;
+		void delete_device(void) override;
+		void always_executed_hook(void) override;
+		void read_attr_hardware(std::vector<long>&) override;
+		void write_attr_hardware(std::vector<long>&) override;
 
+		// The shared state/health gate: the fallback allow-function of every
+		// attribute and command. Public because the Command template (which
+		// stays decoupled from this header) calls it on the author's class.
 		virtual void is_default_allowed(AttReqType type = READ_REQ);
-		map<string, _Data*> attribute;
-
-		template<class T> void get_property(const string&, T&);
-		template<class T> void put_property(const string&, T&);
 
 	protected:
+		// User lifecycle hooks.
 		virtual void is_init_allowed(void) {}
 		virtual void init(void) {}
 		virtual void always_executed(void) {}
@@ -91,120 +98,98 @@ class Device : public Bridge, public Tango::CallBack
 		virtual void write_hardware(void) {}
 		virtual void deinit(void) {}
 
-		Device* local_bind(const string&);
-		Device* local_bind(const string&, const string&);
-
-		virtual void new_event(string&, stringstream&) {}
-
 		void not_implemented_yet_impl(const char*);
+		void throw_exception_impl(const std::string&, const char*);
 
-		template<class C, class T> Attribute* add_attribute(const char*, enum AttrWriteType,
-				T C::*, const char* = NULL, const char* = NULL, const char* = NULL,
-				const char* = NULL, const char* = NULL, const DispLevel = OPERATOR);
-		template<class C, class T> Attribute* add_attribute(const char*, enum AttrWriteType,
-				T C::*, void (C::*)(AttReqType), const char* = NULL, const char* = NULL,
-				const char* = NULL, const char* = NULL, const char* = NULL, const DispLevel = OPERATOR);
+		void sleep(const unsigned int);
+		void msleep(const unsigned int);
+		bool is_initialized(void);
+
+		template<class C, class T> void add_attribute(const char*, AttrWriteType,
+				T C::*, const AttrProps& = {});
+		template<class C, class T> void add_attribute(const char*, AttrWriteType,
+				T C::*, void (C::*)(AttReqType), const AttrProps& = {});
 
 		template<class O, class C, class I> void add_command(const char*, O (C::*)(I&),
-				void (C::*)(I&) = NULL, const char* = "", const char* = "");
-		template<class C, class I> void add_command(const char*, void (C::*)(I&),
-				void (C::*)(I&) = NULL, const char* = "", const char* = "");
+				void (C::*)(void) = nullptr, const char* = "", const char* = "");
 		template<class O, class C> void add_command(const char*, O (C::*)(void),
-				void (C::*)(void) = NULL, const char* = "", const char* = "");
-		template<class C> void add_command(const char*, void (C::*)(void),
-				void (C::*)(void) = NULL, const char* = "", const char* = "");
+				void (C::*)(void) = nullptr, const char* = "", const char* = "");
 
-		void set_init(const string & = "The Device is in INIT state", const char * = NULL);
-		void set_on(const string & = "The Device is in ON state", const char * = NULL);
-		void set_fault(const string & = "The Device is in FAULT state", const char * = NULL);
-		void set_off(const string & = "The Device is in OFF state", const char * = NULL);
-		void set_moving(const string & = "The Device is in MOVING state", const char * = NULL);
-		void set_standby(const string & = "The Device is in STANDBY state", const char * = NULL);
-		void set_comm_fault(const string & = "The Device is in COMMUNICATION FAULT state", const char * = NULL);
-		void set_alarm(const string & = "The Device is in ALARM state", const char * = NULL);
-		void set_open(const string & = "The Device is in OPEN state", const char * = NULL);
-		void set_close(const string & = "The Device is in CLOSE state", const char * = NULL);
+		// Device properties: the two-argument form throws if the property is
+		// missing or empty, the three-argument form falls back to a default.
+		template<class T> void get_property(const std::string&, T&);
+		template<class T> void get_property(const std::string&, T&, const T&);
+		template<class T> void put_property(const std::string&, T&);
 
-		inline bool are_requested(const string &s1, const string &s2, const string &s3, const string &s4, const string &s5) {
-			set<string> attr_req; attr_req.insert(s1); attr_req.insert(s2);	attr_req.insert(s3); attr_req.insert(s4);
-			attr_req.insert(s5); return _requested(attr_req); };
-		inline bool are_requested(const string &s1, const string &s2, const string &s3, const string &s4) {
-			set<string> attr_req; attr_req.insert(s1); attr_req.insert(s2);	attr_req.insert(s3); attr_req.insert(s4);
+		void set_init(const std::string & = "The Device is in INIT state", const char * = nullptr);
+		void set_on(const std::string & = "The Device is in ON state", const char * = nullptr);
+		void set_fault(const std::string & = "The Device is in FAULT state", const char * = nullptr);
+		void set_off(const std::string & = "The Device is in OFF state", const char * = nullptr);
+		void set_moving(const std::string & = "The Device is in MOVING state", const char * = nullptr);
+		void set_standby(const std::string & = "The Device is in STANDBY state", const char * = nullptr);
+		void set_comm_fault(const std::string & = "The Device is in COMMUNICATION FAULT state", const char * = nullptr);
+		void set_alarm(const std::string & = "The Device is in ALARM state", const char * = nullptr);
+		void set_open(const std::string & = "The Device is in OPEN state", const char * = nullptr);
+		void set_close(const std::string & = "The Device is in CLOSE state", const char * = nullptr);
+
+		// True iff every named attribute is in the pending request set (and
+		// consumes them). One variadic form covers any arity; is_requested is
+		// the single-attribute spelling.
+		template<class... Args> bool are_requested(const Args&... names) {
+			std::set<std::string> attr_req{ std::string(names)... };
 			return _requested(attr_req); };
-		inline bool are_requested(const string &s1, const string &s2, const string &s3) {
-			set<string> attr_req; attr_req.insert(s1); attr_req.insert(s2);	attr_req.insert(s3); return _requested(attr_req); };
-		inline bool are_requested(const string &s1, const string &s2) {
-			set<string> attr_req; attr_req.insert(s1); attr_req.insert(s2);	return _requested(attr_req); };
-		inline bool is_requested(const string &s1) { set<string> attr_req; attr_req.insert(s1);	return _requested(attr_req); };
-//		void get_all_requests(vector<string>&);
+		inline bool is_requested(const std::string &s1) { return are_requested(s1); };
+
+		bool comm_fault;
 
 	private:
+		void initialize(void);
+		void deinit_once(void);   // idempotent: runs deinit() at most once per init
+		bool initialized;
+
+		void is_attr_hardware_allowed(const std::string&, Tango::AttReqType);
+		bool _requested(std::set<std::string>&);
+		void _attr_hardware(std::vector<long>&, Tango::AttReqType);
+		void set_impl(Tango::DevState, const char *, const bool, const std::string&);
+
 		Tango::Attr* get_attr(const char*, AttrWriteType, long, AttrDataFormat);
-		Tango::Attribute* get_attribute(const char*, AttrWriteType);
-		void _add_attribute(Tango::Attr*, const char*, const char*, const char*, const char*, const char*);
-		Tango::Command* get_command(const string&, DeviceClass<void>*);
+		void _add_attribute(Tango::Attr*, const AttrProps&);
+		Tango::Command* get_command(const std::string&, Tango::DeviceClass*);
 		void _add_command(Tango::Command*);
-		void _get_property(const string&, Tango::DbData&);
-		void _put_property(const string&, stringstream&);
+		bool _get_property(const std::string&, Tango::DbData&);
+		void _put_property(const std::string&, std::stringstream&);
 
-		void is_attr_hardware_allowed(const string&, Tango::AttReqType);
-
-		void push_event(Tango::EventData*);
-		Device* bind_fail(const string&);
-
-		void pre_init(void);
-		void pre_read_hardware(void);
-		void post_write_hardware(set<string>&);
-		Attribute *ds;
-		unsigned short devicestate;
-		void always_allowed(AttReqType req) { (void)req; }
-
-		friend class Device_3ImplExt2;
-
-		map<string, _Data*>::const_iterator attr_cit;
+		// Per-attribute allow-gate, keyed by attribute name.
+		std::map<std::string, std::function<void(AttReqType)>> attribute;
+		std::set<std::string> attr_list;
 };
 
-template<class C, class T> Attribute* Device::add_attribute(const char *name, enum AttrWriteType attr_type,
-		T C::*data_ptr, const char *unit, const char *min_value, const char *max_value,
-		const char *format, const char *description, const DispLevel level)
+template<class C, class T> void Device::add_attribute(const char *name, AttrWriteType attr_type,
+		T C::*data_ptr, const AttrProps &props)
 {
-
-	return add_attribute(name, attr_type, data_ptr, (void (C::*)(AttReqType))&Device::is_default_allowed,
-			unit, min_value, max_value, format, description, level);
+	// The cast fixes C for deduction (a base member pointer converts to a
+	// derived one, but conversions do not participate in deduction).
+	add_attribute(name, attr_type, data_ptr,
+			static_cast<void (C::*)(AttReqType)>(&Device::is_default_allowed), props);
 }
 
-template<class C, class T> Attribute* Device::add_attribute(const char *name, enum AttrWriteType attr_type,
-		T C::*data_ptr, void (C::*allow_fpt)(AttReqType), const char *unit,
-		const char *min_value, const char *max_value, const char *format, const char *description, const DispLevel level)
+template<class C, class T> void Device::add_attribute(const char *name, AttrWriteType attr_type,
+		T C::*data_ptr, void (C::*allow_fpt)(AttReqType), const AttrProps &props)
 {
-	Tango::Attr *tattr_ptr;
-	Attr<C,T> *attr_ptr = new Attr<C,T>(name, attr_type, data_ptr, level);
-	long data_type = attr_ptr->data_type;
-	Tango::AttrDataFormat tformat = attr_ptr->dim_x > 1? Tango::SPECTRUM : Tango::SCALAR;
+	using A = Attr<C,T>;
 
-	if ((tattr_ptr = get_attr(name, attr_type, data_type, tformat)) == NULL)
-		_add_attribute(attr_ptr, unit, min_value, max_value, format, description);
-	else
-		delete attr_ptr;
+	if (get_attr(name, attr_type, A::data_type, A::format) == nullptr)
+		_add_attribute(new A(name, attr_type, data_ptr, props.level), props);
 
-	AttributeExt<T> *ptr = new AttributeExt<T>((Tango::DeviceImpl*)this, get_attribute(name, attr_type));
-
-	Data<C> *d = new Data<C>(ptr, (C*)this, allow_fpt);
-	attribute[name] = d;
-
-	return ptr;
+	attribute[name] = [this, allow_fpt](AttReqType type) {
+		(static_cast<C*>(this)->*allow_fpt)(type);
+	};
 }
 
 template<class O, class C, class I> void Device::add_command(const char *name, O (C::*exec_fpt)(I&),
-		void (C::*allow_fpt)(I&), const char *idesc, const char *odesc)
+		void (C::*allow_fpt)(void), const char *idesc, const char *odesc)
 {
 	_add_command(new Command<O,C,I>(name, exec_fpt, allow_fpt, idesc, odesc));
-}
-
-template<class C, class I> void Device::add_command(const char *name, void (C::*exec_fpt)(I&),
-		void (C::*allow_fpt)(I&), const char *idesc, const char *odesc)
-{
-	_add_command(new Command<void,C,I>(name, exec_fpt, allow_fpt, idesc, odesc));
 }
 
 template<class O, class C> void Device::add_command(const char *name, O (C::*exec_fpt)(void),
@@ -213,38 +198,28 @@ template<class O, class C> void Device::add_command(const char *name, O (C::*exe
 	_add_command(new Command<O,C,void>(name, exec_fpt, allow_fpt, idesc, odesc));
 }
 
-template<class C> void Device::add_command(const char *name, void (C::*exec_fpt)(void),
-		void (C::*allow_fpt)(void), const char *idesc, const char *odesc)
-{
-	_add_command(new Command<void,C,void>(name, exec_fpt, allow_fpt, idesc, odesc));
-}
-
-template<typename T> void Device::get_property(const string &name, T &ret)
+template<class T> void Device::get_property(const std::string &name, T &ret)
 {
 	Tango::DbData dev_prop;
-	_get_property(name, dev_prop);
+	if (!_get_property(name, dev_prop))
+		throw_exception("Missing or empty " + name + " device property");
 	dev_prop[0] >> ret;
 }
 
-template<typename T> void Device::put_property(const string &name, T &in)
+template<class T> void Device::get_property(const std::string &name, T &ret, const T &fallback)
 {
-	stringstream val;
+	Tango::DbData dev_prop;
+	if (_get_property(name, dev_prop))
+		dev_prop[0] >> ret;
+	else
+		ret = fallback;
+}
+
+template<class T> void Device::put_property(const std::string &name, T &in)
+{
+	std::stringstream val;
 	val << in;
 	_put_property(name, val);
 }
 
-class Device_3ImplExt2 : public Tango::Device_3ImplExt
-{
-	public:
-		Device_3ImplExt2(Device *d) : td(d) {}
-		void delete_dev() {
-			td->deinit();
-		}
-	private:
-		Device *td;
-};
-
 } // namespace Trescone
-
-#endif	// _TRESCONE_DEVICE_H
-

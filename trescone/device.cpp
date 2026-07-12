@@ -10,32 +10,141 @@
 
 #include "trescone/device.h"
 
+#include <algorithm>
+#include <chrono>
+#include <exception>
+#include <iterator>
+#include <thread>
+
 namespace Trescone {
 
-#define LOG_PTR Tango::DeviceImpl::get_logger()
-
-Device::Device(DeviceClass<void> *cl, const char *s) : Bridge(cl, s)
+Device::Device(Tango::DeviceClass *cl, const char *s) : Tango::Device_6Impl(cl, s)
 {
-#ifdef HAS_UNIQUE_PTR
-	ext_3.reset(new Device_3ImplExt2(this));
-#else
-	delete ext_3;
-	ext_3 = new Device_3ImplExt2(this);
-#endif
+	comm_fault = false;
+	initialized = false;
 
-	stringstream ss;
-	ss << DEVICESTATE_T_SIZE - 1;
-	ds = add_attribute("DeviceState", READ_WRITE, &Device::devicestate, &Device::always_allowed, "", "0", ss.str().c_str());
-	ds->set_memorized("0");
+	// Give each log appender a Trescone conversion pattern. set_layout takes
+	// ownership, so allocate one layout per appender (ceded to log4tango).
+	log4tango::AppenderList apl = get_logger()->get_all_appenders();
+	for (auto *app : apl) {
+		log4tango::PatternLayout *pl = new log4tango::PatternLayout();
+		pl->set_conversion_pattern("%R.%d{%l} %p %c %m");
+		app->set_layout(pl);
+	}
 }
 
-Device::~Device(void)
+//-----------------------------------------------------------------------------
+// Tango framework hooks: lifecycle
+//-----------------------------------------------------------------------------
+
+void Device::init_device(void)
 {
-	map<string, _Data*>::iterator it;
-	for (it = attribute.begin(); it != attribute.end(); ++it) {
-		delete (it->second)->attr;
-		delete (it->second);
+	try {
+		init();
+		initialize();
 	}
+	catch (Tango::DevFailed &e) {
+		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true,
+				std::string("Initialization failed: ") + std::string(e.errors[0].desc));
+	}
+	catch (std::exception &e) {
+		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true,
+				std::string("Initialization failed: ") + e.what());
+	}
+	catch (...) {
+		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true,
+				"Initialization failed: unknown exception");
+	}
+}
+
+// deinit() is anchored to the only 10.4 teardown site that calls a hook on the
+// live device: delete_device(), invoked on Init / DevRestart. This idempotent
+// helper runs deinit() at most once per successful init and never propagates.
+//
+// Note: Tango 10.4 offers no working hook to run the author's deinit() on
+// process shutdown -- delete_dev is non-virtual, and a virtual call from the
+// base destructor would resolve to the empty Device::deinit(). Shutdown
+// resource release is therefore left to the OS (deliberate limitation).
+void Device::deinit_once(void)
+{
+	if (!initialized)
+		return;
+	initialized = false;
+	try {
+		deinit();
+	}
+	catch (Tango::DevFailed &e) {
+		ERROR << e.errors[0].desc;
+	}
+	catch (std::exception &e) {
+		ERROR << e.what();
+	}
+	catch (...) {
+		ERROR << "unknown exception";
+	}
+}
+
+void Device::delete_device(void)
+{
+	// Give the author a veto on teardown (Init / DevRestart): is_init_allowed()
+	// denies by throwing, which propagates and aborts the restart. Only
+	// meaningful while the device is up, so it is gated on the init state.
+	if (is_initialized())
+		is_init_allowed();
+	deinit_once();
+}
+
+void Device::always_executed_hook(void)
+{
+	if (!is_initialized())
+		return;
+
+	try {
+		always_executed();
+	}
+	catch (Tango::DevFailed &e) {
+		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true, std::string(e.errors[0].desc));
+	}
+	catch (std::exception &e) {
+		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true, std::string(e.what()));
+	}
+	catch (...) {
+		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true, "unknown exception");
+	}
+}
+
+//-----------------------------------------------------------------------------
+// Tango framework hooks: attribute hardware access and request gating
+//-----------------------------------------------------------------------------
+
+void Device::_attr_hardware(std::vector<long> &attr_list_id, Tango::AttReqType req)
+{
+	if (!is_initialized())
+		throw_exception("Device isn't properly initialized");
+
+	attr_list.clear();
+	for (unsigned long i = 0; i < attr_list_id.size(); i++)
+		attr_list.insert(get_device_attr()->get_attr_by_ind(attr_list_id[i]).get_name());
+
+	for (const auto &name : attr_list)
+		is_attr_hardware_allowed(name, req);
+}
+
+void Device::read_attr_hardware(std::vector<long> &attr_list_id)
+{
+	_attr_hardware(attr_list_id, Tango::READ_REQ);
+	read_hardware();
+}
+
+void Device::write_attr_hardware(std::vector<long> &attr_list_id)
+{
+	_attr_hardware(attr_list_id, Tango::WRITE_REQ);
+	write_hardware();
+}
+
+void Device::is_attr_hardware_allowed(const std::string &name, Tango::AttReqType type)
+{
+	attribute.at(name)(type);
 }
 
 void Device::is_default_allowed(Tango::AttReqType type)
@@ -46,43 +155,118 @@ void Device::is_default_allowed(Tango::AttReqType type)
 	if (comm_fault)
 		throw_exception("Not allowed due communication failure");
 
-	if (! is_initialized())
+	if (!is_initialized())
 		throw_exception("Not allowed due failed initialization");
 
 	if (get_state() == Tango::UNKNOWN)
 		throw_exception("Not allowed due hardware never reached");
 }
 
-void Device::_get_property(const string &name, Tango::DbData &dev_prop)
+bool Device::_requested(std::set<std::string> &attr_req)
 {
-	dev_prop.push_back(Tango::DbDatum(name));
-
-	if (Tango::Util::instance()->_UseDb==true)
-		get_db_device()->get_property(dev_prop);
-
-	if (dev_prop[0].size() >= 2)
-		ERROR << "get_property failed!";
-
-	if (dev_prop[0].is_empty())
-		throw_exception(string("Missing ") + name + string(" property!"));
-
-	if (dev_prop[0].value_string[0].length() == 0)
-		throw_exception(name + string(" property is empty!"));
+	if (std::includes(attr_list.begin(), attr_list.end(), attr_req.begin(), attr_req.end())) {
+		std::set<std::string> ret;
+		std::set_difference(attr_list.begin(), attr_list.end(), attr_req.begin(), attr_req.end(),
+				std::inserter(ret, ret.begin()));
+		attr_list = ret;
+		return true;
+	}
+	return false;
 }
 
-void Device::_put_property(const string &name, stringstream &val)
+//-----------------------------------------------------------------------------
+// State machine
+//-----------------------------------------------------------------------------
+
+void Device::set_impl(Tango::DevState st, const char *pr_func, const bool is_comm_fault, const std::string &new_status)
 {
-	Tango::Database *rwdb = get_writeable_database();
-	Tango::DbDatum dbdatum_put(name);
-	Tango::DbData dbdata_put;
+	std::string msgtolog;
+	bool changed = false;
 
-	string tmp = val.str();
-	dbdatum_put << tmp;
+	comm_fault = is_comm_fault;
 
-	dbdata_put.push_back(dbdatum_put);
-	rwdb->put_device_property(get_name(), dbdata_put);
+	if (get_state() != st) {
+		set_state(st);
+		msgtolog += "State changed to: " + std::string(Tango::DevStateName[st]) + " ";
+		changed = true;
+	}
 
-	delete rwdb;
+	if (get_status() != new_status) {
+		set_status(new_status);
+		msgtolog += "Status changed to: " + new_status;
+		changed = true;
+	}
+
+	if (changed) {
+		switch (st) {
+			case Tango::FAULT:
+				ERROR_STREAM << pr_func << " " << msgtolog;
+				break;
+			default:
+				DEBUG_STREAM << pr_func << " " << msgtolog;
+				break;
+		}
+	}
+}
+
+void Device::set_init(const std::string &mesg, const char *pr_func)
+{
+	set_impl(INIT, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, false, mesg);
+}
+
+void Device::set_on(const std::string &mesg, const char *pr_func)
+{
+	set_impl(ON, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, false, mesg);
+}
+
+void Device::set_fault(const std::string &mesg, const char *pr_func)
+{
+	set_impl(FAULT, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, false, mesg);
+}
+
+void Device::set_off(const std::string &mesg, const char *pr_func)
+{
+	set_impl(OFF, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, false, mesg);
+}
+
+void Device::set_moving(const std::string &mesg, const char *pr_func)
+{
+	set_impl(MOVING, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, false, mesg);
+}
+
+void Device::set_standby(const std::string &mesg, const char *pr_func)
+{
+	set_impl(STANDBY, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, false, mesg);
+}
+
+void Device::set_comm_fault(const std::string &mesg, const char *pr_func)
+{
+	set_impl(FAULT, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, true, mesg);
+}
+
+void Device::set_alarm(const std::string &mesg, const char *pr_func)
+{
+	set_impl(ALARM, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, false, mesg);
+}
+
+void Device::set_open(const std::string &mesg, const char *pr_func)
+{
+	set_impl(OPEN, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, false, mesg);
+}
+
+void Device::set_close(const std::string &mesg, const char *pr_func)
+{
+	set_impl(CLOSE, pr_func == nullptr ? __PRETTY_FUNCTION__ : pr_func, false, mesg);
+}
+
+//-----------------------------------------------------------------------------
+// Exceptions, sleeps, init state
+//-----------------------------------------------------------------------------
+
+void Device::throw_exception_impl(const std::string &message, const char *pr_func)
+{
+	// Parenthesised so the function-like throw_exception macro does not fire.
+	(Tango::Except::throw_exception)("Error", message, pr_func);
 }
 
 void Device::not_implemented_yet_impl(const char *pr_func)
@@ -90,285 +274,112 @@ void Device::not_implemented_yet_impl(const char *pr_func)
 	throw_exception_impl("Not implemented yet!", pr_func);
 }
 
-void Device::set_init(const string &mesg, const char *pr_func)
+void Device::sleep(const unsigned int seconds)
 {
-	set_impl(INIT, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 0, mesg);
+	std::this_thread::sleep_for(std::chrono::seconds(seconds));
 }
 
-void Device::set_on(const string &mesg, const char *pr_func)
+void Device::msleep(const unsigned int milliseconds)
 {
-	set_impl(ON, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 0, mesg);
+	std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
 }
 
-void Device::set_fault(const string &mesg, const char *pr_func)
+bool Device::is_initialized(void)
 {
-	set_impl(FAULT, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 0, mesg);
+	return initialized;
 }
 
-void Device::set_off(const string &mesg, const char *pr_func)
+void Device::initialize(void)
 {
-	set_impl(OFF, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 0, mesg);
+	initialized = true;
 }
 
-void Device::set_moving(const string &mesg, const char *pr_func)
-{
-	set_impl(MOVING, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 0, mesg);
-}
-
-void Device::set_standby(const string &mesg, const char *pr_func)
-{
-	set_impl(STANDBY, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 0, mesg);
-}
-
-void Device::set_comm_fault(const string &mesg, const char *pr_func)
-{
-	set_impl(FAULT, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 1, mesg);
-}
-
-void Device::set_alarm(const string &mesg, const char *pr_func)
-{
-	set_impl(ALARM, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 0, mesg);
-}
-
-void Device::set_open(const string &mesg, const char *pr_func)
-{
-	set_impl(OPEN, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 0, mesg);
-}
-
-void Device::set_close(const string &mesg, const char *pr_func)
-{
-	set_impl(CLOSE, pr_func == NULL? __PRETTY_FUNCTION__ : pr_func, 0, mesg);
-}
-
-/*void Device::get_all_requests(vector<string> &all_reqs)
-{
-	_get_all_requests(all_reqs);
-}*/
-
-void Device::push_event(Tango::EventData *ev)
-{
-	DEBUG << "entering...";
-	string attr_name;
-	stringstream attr_value;
-
-	if (ev->err) {
-		string errmsg;
-		for (unsigned int i=0; i<ev->errors.length(); i++)
-			errmsg += string(ev->errors[i].reason) + ": " + string(ev->errors[i].desc) + "\n";
-		set_comm_fault(errmsg);
-		return;
-	}
-
-	string tmp;
-	attr_value >> tmp;
-	attr_value.str(tmp);
-
-	new_event(attr_name, attr_value);
-}
-
-void Device::is_attr_hardware_allowed(const string &name, Tango::AttReqType ty)
-{
-	_Data *d = attribute[name];
-	d->is_allowed(ty);
-}
+//-----------------------------------------------------------------------------
+// Attribute and command registration internals
+//-----------------------------------------------------------------------------
 
 Tango::Attr* Device::get_attr(const char *name, AttrWriteType wtype, long dtype, AttrDataFormat format)
 {
-	(void)wtype; (void)dtype; (void)format;
 	Tango::MultiClassAttribute *mca = get_device_class()->get_class_attr();
-	vector<Tango::Attr*>::iterator it;
-	for (it=mca->get_attr_list().begin(); it!=mca->get_attr_list().end(); ++it) {
-		if ((*it)->get_name() == string(name)) {
-			if ((*it)->get_writable() != wtype ||
-					(*it)->get_type() != dtype ||
-					(*it)->get_format() != format) {
+	for (auto *a : mca->get_attr_list()) {
+		if (a->get_name() == std::string(name)) {
+			if (a->get_writable() != wtype || a->get_type() != dtype || a->get_format() != format)
 				ERROR << "Two attribute with same name \"" << name
-					<< "\" but different signature! " << endl;
-			}
-			return (*it);
+					<< "\" but different signature!";
+			return a;
 		}
 	}
-	return NULL;
+	return nullptr;
 }
 
-Tango::Attribute* Device::get_attribute(const char *name, AttrWriteType t)
-{
-	Tango::MultiAttribute *ma = get_device_attr();
-
-	if (t == READ)
-		return &(ma->get_attr_by_name(name));
-	else
-		return &(ma->get_w_attr_by_name(name));
-}
-
-void Device::_add_attribute(Tango::Attr *attr_ptr, const char *unit, const char *min_value,
-		const char *max_value, const char *format, const char *description)
+void Device::_add_attribute(Tango::Attr *attr_ptr, const AttrProps &props)
 {
 	Tango::UserDefaultAttrProp prop;
-	prop.set_standard_unit("1.0");
-	if (unit) {
-		prop.set_unit(unit);
-		prop.set_display_unit(unit);
+	if (props.unit) {
+		prop.set_unit(props.unit);
+		prop.set_display_unit(props.unit);
 	}
-	if (min_value)
-		prop.set_min_value(min_value);
-	if (max_value)
-		prop.set_max_value(max_value);
-	if (format)
-		prop.set_format(format);
-	if (description)
-		prop.set_description(description);
+	if (props.min_value)
+		prop.set_min_value(props.min_value);
+	if (props.max_value)
+		prop.set_max_value(props.max_value);
+	if (props.format)
+		prop.set_format(props.format);
+	if (props.description)
+		prop.set_description(props.description);
 	attr_ptr->set_default_properties(prop);
+
+	if (props.memorized) {
+		attr_ptr->set_memorized();
+		attr_ptr->set_memorized_init(true);
+	}
+
 	Tango::DeviceImpl::add_attribute(attr_ptr);
 }
 
-Tango::Command* Device::get_command(const string &name, DeviceClass<void> *tdc)
+Tango::Command* Device::get_command(const std::string &name, Tango::DeviceClass *tdc)
 {
-	vector<Tango::Command*>::iterator it;
-	for(it = tdc->command_list.begin(); it != tdc->command_list.end(); ++it) {
-		if ((*it)->get_name() == name) {
-			return (*it);
-		}
-	}
-	return NULL;
+	for (auto *c : tdc->get_command_list())
+		if (c->get_name() == name)
+			return c;
+	return nullptr;
 }
 
 void Device::_add_command(Tango::Command *new_cmd)
 {
-	Tango::Command *ptr;
-	DeviceClass<void> *tdc = dynamic_cast<DeviceClass<void>*>(Tango::DeviceImpl::get_device_class());
+	Tango::DeviceClass *tdc = get_device_class();
 
-	if ((ptr = get_command(new_cmd->get_name(), tdc)) == NULL)
-		tdc->command_list.push_back(new_cmd);
+	// Commands live at class level: the first device registers them, every
+	// later registration (more devices, Init / DevRestart) is a no-op.
+	if (get_command(new_cmd->get_name(), tdc) == nullptr)
+		tdc->get_command_list().push_back(new_cmd);
+	else
+		delete new_cmd;
 }
 
-Device* Device::bind_fail(const string &devicename)
+//-----------------------------------------------------------------------------
+// Device properties
+//-----------------------------------------------------------------------------
+
+bool Device::_get_property(const std::string &name, Tango::DbData &dev_prop)
 {
-	string mesg = "Device \"" + devicename + "\" isn't in this instance";
-	throw_exception(mesg);
-	return NULL;
+	dev_prop.push_back(Tango::DbDatum(name));
+
+	if (Tango::Util::instance()->use_db())
+		get_db_device()->get_property(dev_prop);
+
+	return !dev_prop[0].is_empty() && dev_prop[0].value_string[0].length() != 0;
 }
 
-Device* Device::local_bind(const string &devicename)
+void Device::_put_property(const std::string &name, std::stringstream &val)
 {
-	Tango::DeviceImpl* dl = Tango::Util::instance()->get_device_by_name(devicename);
+	Tango::DbDatum dbdatum_put(name);
+	std::string tmp = val.str();
+	dbdatum_put << tmp;
 
-	if (dl) {
-		for (unsigned int i=0; i<10; i++) {
-			if (dl->get_exported_flag())
-				return dynamic_cast<Device*>(dl);
-			msleep(100);
-		}
-	}
-	return bind_fail(devicename);
-}
-
-Device* Device::local_bind(const string &classname, const string &devicename)
-{
-	vector<Tango::DeviceImpl*>::iterator it;
-	vector<Tango::DeviceImpl*> dl = Tango::Util::instance()->get_device_list_by_class(classname);
-	for (it = dl.begin(); it != dl.end(); ++it) {
-		if ((*it)->get_name() == devicename) {
-			for (unsigned int i=0; i<10; i++) {
-				if ((*it)->get_exported_flag())
-					return dynamic_cast<Device*>((*it));
-				msleep(100);
-			}
-		}
-	}
-	return bind_fail(devicename);
-}
-
-void Device::pre_init(void)
-{
-	Attribute *ptr;
-	for (attr_cit = attribute.begin(); attr_cit != attribute.end(); ++attr_cit) {
-		ptr = (*attr_cit).second->attr;
-		if (ptr->is_memorized()) {
-			vector<string> values;
-			try {
-				ptr->get_property("__value", values);
-				ptr->mem_value.str(values[0]);
-			}
-			catch(...) {
-				ptr->mem_value.clear();
-				ptr->mem_value.str(ptr->default_mem_value);
-			}
-			if (ptr->get_name() == "DeviceState") {
-				stringstream conv;
-				unsigned short val;
-				conv.str(ptr->mem_value.str());
-				conv >> val;
-				ptr->set_write_value(val);
-				devicestate = val;
-			}
-		}
-	}
-}
-
-void Device::pre_read_hardware(void)
-{
-	if (is_requested("DeviceState")) {}
-}
-
-void Device::post_write_hardware(set<string> &alist)
-{
-	Attribute *ptr;
-	set<string>::const_iterator cit;
-	for (cit = alist.begin(); cit != alist.end(); ++cit) {
-		attr_cit = attribute.find((*cit));
-		ptr = (*attr_cit).second->attr;
-		if (ptr->is_memorized()) {
-			vector<string> vs;
-			stringstream conv;
-			switch(ptr->get_data_type()) {
-				case Tango::DEV_SHORT:
-					{ short val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_USHORT:
-					{ unsigned short val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_LONG:
-					{ long val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_ULONG:
-					{ unsigned long val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_LONG64:
-					{ long val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_ULONG64:
-					{ unsigned long long val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_FLOAT:
-					{ float val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_DOUBLE:
-					{ double val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_STRING:
-					{ char *cptr; ptr->get_write_value(cptr);
-						string val(cptr);
-						conv << val << ends; }
-				       break;
-				case Tango::DEV_BOOLEAN:
-					{ bool val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_UCHAR:
-					{ unsigned char val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_STATE:
-					{ int val; ptr->get_write_value(val); conv << val << ends; }
-				       break;
-				case Tango::DEV_ENCODED:
-				       ERROR << "Dev_encoded isn't supported!";
-				       break;
-			}
-			vs.push_back(conv.str());
-			ptr->put_property("__value", vs);
-		}
-	}
+	Tango::DbData dbdata_put;
+	dbdata_put.push_back(dbdatum_put);
+	get_db_device()->put_property(dbdata_put);
 }
 
 } // namespace Trescone
-

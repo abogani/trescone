@@ -8,47 +8,16 @@
 //
 //=============================================================================
 
-#ifndef _TRESCONE_LOGGING_H
-#define _TRESCONE_LOGGING_H
+#pragma once
 
-namespace Trescone {
+#include <tango/server/LogAdapter.h>
 
-#undef FATAL_STREAM
-#define FATAL_STREAM \
-  if (LOG_PTR->is_fatal_enabled()) \
-    LOG_PTR->fatal_stream() \
-      << log4tango::LogInitiator::_begin_log
-
-#undef ERROR_STREAM
-#define ERROR_STREAM \
-  if (LOG_PTR->is_error_enabled()) \
-    LOG_PTR->error_stream() \
-      << log4tango::LogInitiator::_begin_log
-
-#undef WARN_STREAM
-#define WARN_STREAM \
-  if (LOG_PTR->is_warn_enabled()) \
-    LOG_PTR->warn_stream() \
-      << log4tango::LogInitiator::_begin_log
-
-#undef INFO_STREAM
-#define INFO_STREAM \
-  if (LOG_PTR->is_info_enabled()) \
-    LOG_PTR->info_stream() \
-      << log4tango::LogInitiator::_begin_log
- 
-#undef DEBUG_STREAM
-#define DEBUG_STREAM \
-  if (LOG_PTR->is_debug_enabled()) \
-    LOG_PTR->debug_stream() \
-      << log4tango::LogInitiator::_begin_log
-
+// Tango's native FATAL_STREAM..DEBUG_STREAM macros (tango/server/LogAdapter.h)
+// are the canonical spelling inside Device methods and work here as-is. The
+// five short forms below are Trescone sugar on top of them: same streams,
+// with the enclosing function name prepended to the message.
 #define DEBUG	DEBUG_STREAM << __PRETTY_FUNCTION__ << " "
-#define INFO	INFO_STREAM << __PRETTY_FUNCTION__ << " "
-#define WARNING	WARN_STREAM << __PRETTY_FUNCTION__ << " "
+#define INFO	INFO_STREAM  << __PRETTY_FUNCTION__ << " "
+#define WARNING	WARN_STREAM  << __PRETTY_FUNCTION__ << " "
 #define ERROR	ERROR_STREAM << __PRETTY_FUNCTION__ << " "
 #define FATAL	FATAL_STREAM << __PRETTY_FUNCTION__ << " "
-
-} // namespace Trescone
-
-#endif // _TRESCONE_LOGGING_H

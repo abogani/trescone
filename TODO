@@ -1,5 +1,0 @@
-It is necessarcy check range in Attribute class? In the case uncomment limit in Attribute_type classes
-Optimize Command class (avoid an useless copy)
-Missing DEV_ENVCODED support in AttributeAttr, SpectrumAttr and Command 
-Missing CONST_DEV_STRING, DEVVAR_LONGSTRINGARRAY and DEVVAR_DOUSBLESTRINGARRAY data types in Command
-Fix build error for DEVVAR_LONG64ARRAY, DEV_ULONG64, DEVVAR_ULONG64ARRAY and DEVVAR_CHARARRAY data types in Command

@@ -9,20 +9,9 @@
 //=============================================================================
 
 #include <trescone/real_main.h>
-#include <trescone/deviceclass.h>
 #include "skel.h"
-
-// Write cvs tag into the objet file
-const char *TagName = "$Name:  $";
-
-using namespace Trescone;
 
 int main(int argc, char *argv[])
 {
-	setup(argc, argv);
-
-	vector<DeviceClass<void>*> devclass_list;
-	devclass_list.push_back(new DeviceClass<Skel>());
-
-	return loop(devclass_list);
+	return Trescone::run<Skel>(argc, argv);
 }

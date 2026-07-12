@@ -8,83 +8,44 @@
 //
 //=============================================================================
 
-#ifndef _SKEL_H
-#define _SKEL_H
+#pragma once
 
 #include <trescone/device.h>
-//#include <trescone/cycling.h>
-//#include <trescone/history.h>
 
 using namespace Trescone;
 
-class Skel : public Device//, public Cycling
+// A minimal device server: extend Device, register attributes and commands in
+// the constructor, implement the lifecycle hooks. Everything outside the core
+// (transport, protocols, cycling, history, ...) is the device author's job.
+class Skel : public Device
 {
 	public:
-		Skel(DeviceClass<void>*,const char*);
-		~Skel();
-		void deinit(void);
-		void init(void);
-		void always_executed(void);
-		void read_hardware(void);
-		void write_hardware(void);
-//		void on(void);
-//		void off(void);
-//		void standby(void);
-//		void reset(void);
-//		void abort(void);
-//		void startcycling(void);
-//
-//		void writecurr(const double, struct timeval* = NULL);
-//		double readcurr(struct timeval* = NULL);
-//		void writevolt(const double, struct timeval* = NULL);
-//		double readvolt(struct timeval* = NULL);
-#ifndef NDEBUG
-//	string sendcmd(string);
-#endif
+		Skel(Tango::DeviceClass*, const char*);
+
+		// Lifecycle hooks (called by the framework).
+		void init(void) override;              // one-time setup on Init
+		void deinit(void) override;            // teardown on Init / DevRestart
+		void always_executed(void) override;   // before every request: refresh state
+		void read_hardware(void) override;     // service pending attribute reads
+		void write_hardware(void) override;    // service pending attribute writes
+
+		// Commands: raw Tango types in and out.
+		void on(void);
+		void off(void);
+		Tango::DevDouble scale(Tango::DevDouble&);
 
 	protected:
-//		bool cc;
-//		string maxcurr, hw_maxcurr, maxvolt, hw_maxvolt;
-//
-//		void is_currvolt_allowed(AttReqType);
-//		void is_current_allowed(AttReqType);
-//		void is_voltage_allowed(AttReqType);
-//		void is_onoffstandby_allowed(void);
-//		void is_cycling_allowed(void);
-//		void is_reset_allowed(void);
-//		void is_abort_allowed(void);
-//		void is_init_allowed(void);
-//
-//		Attribute *current_attr, *voltage_attr, *currentset_attr, *voltageset_attr;
-//		double current, currentset, voltage, voltageset;
-//		bool status[16];
-//		string idn;
+		// Allow-functions. Return normally to permit, throw to deny.
+		// Attribute gates take the request direction; command gates are void(void).
+		void is_current_allowed(AttReqType);
+		void is_onoff_allowed(void);
 
-	private:
-//		string interface;
-//		string serialline;
-//		unsigned long baudrate;
-//		unsigned short charlength;
-//		unsigned short stopbits;
-//		string parity;
-//		string hostname;
-//		unsigned short port;
-//
-//		Interface *iface;
-//		omni_mutex *chan;
-//		void _exec_command(const string&, struct timeval* = NULL);
-//		void exec_command(const string&, struct timeval* = NULL);
-//		template<class T>void exec_query(T&, const string&, struct timeval* = NULL);
-//		void exec_query(string&, const string&, struct timeval* = NULL);
-//
-//		void retrieve_status(void);
-//
-//		void ack_interlock(void);
-//		void zeroing(void);
-//
-//		void setmode(void);
-//
-//		History<double> *temperature_history;
+		// Attribute backing members (bound by pointer-to-member). The member
+		// type is the Tango vocabulary: Tango::DevXxx scalars or std::string.
+		Tango::DevDouble current;
+		Tango::DevDouble setpoint;
+		Tango::DevLong   counter;
+
+		// Configuration read from device properties at init().
+		Tango::DevDouble currentlimit;
 };
-
-#endif	// _SKEL_H
