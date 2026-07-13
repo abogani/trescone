@@ -15,10 +15,14 @@
 #include "trescone/command.h"
 #include "trescone/logging.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 
 namespace Trescone {
 
@@ -75,6 +79,7 @@ class Device : public Tango::Device_6Impl
 {
 	public:
 		Device(Tango::DeviceClass*, const char*);
+		~Device(void) override;   // backstop: stop + join the collector (§S4.4.4a)
 
 		// Tango framework hooks. Public because the framework and the device
 		// factory drive them.
@@ -97,6 +102,17 @@ class Device : public Tango::Device_6Impl
 		virtual void read_hardware(void) {}
 		virtual void write_hardware(void) {}
 		virtual void deinit(void) {}
+
+		// The collector: an optional, library-owned thread that refreshes
+		// attribute members OUTSIDE the device monitor. Opt in from init() with
+		// start_collector(); collect() runs one turn; values reach the members
+		// only through publish(), state through the set_* helpers. See README
+		// «The collector» and CONTEXT. (Surface only: the thread is wired in a
+		// later lot — nothing here starts a collector yet.)
+		virtual void collect(void) {}
+		void start_collector(const unsigned int period_ms);
+		void stop_collector(void);
+		template<class F> void publish(F&&); // definition below
 
 		void not_implemented_yet_impl(const char*);
 		void throw_exception_impl(const std::string&, const char*);
@@ -146,6 +162,27 @@ class Device : public Tango::Device_6Impl
 		void initialize(void);
 		void deinit_once(void);   // idempotent: runs deinit() at most once per init
 		bool initialized;
+
+		// Collector state (nomi liberi, semantica normativa §S5.1). Lock order:
+		// device monitor → collector_cv_mutex; the loop takes collector_cv_mutex
+		// only when it does not hold the monitor. collector_stop is atomic:
+		// written under the monitor AND under collector_cv_mutex (barrier + no
+		// lost wakeup), read by the barrier under the monitor and by the cv
+		// predicate.
+		void collector_loop(const unsigned int period_ms);  // the thread body
+		void spawn_collector(const unsigned int period_ms); // (re)spawn: join a
+						// stopped-but-unjoined thread, arm off, thread + tid
+		void stop_and_join(void);       // barrier + synchronous join (deinit, dtor)
+		void safe_fault(const std::string&);   // exception-safe error branch
+		bool collector_discard(void);   // true: caller is the collector thread
+						// and the stop barrier is up
+		std::thread collector_thread;
+		std::thread::id collector_tid;
+		std::condition_variable collector_cv;
+		std::mutex collector_cv_mutex;         // guards the cv predicate only
+		std::atomic<bool> collector_stop{false};
+		unsigned int collector_armed_ms = 0;   // armed period; 0 = not armed
+		bool in_init = false;                  // init_device() in progress
 
 		void is_attr_hardware_allowed(const std::string&, Tango::AttReqType);
 		bool _requested(std::set<std::string>&);
@@ -220,6 +257,19 @@ template<class T> void Device::put_property(const std::string &name, T &in)
 	std::stringstream val;
 	val << in;
 	_put_property(name, val);
+}
+
+// The single gate for assigning members from outside the device monitor. The
+// force=true monitor makes it correct even in NO_SYNC (F5); ensure_self is
+// folded into the monitor, so it is correct from never-registered threads (F4).
+// Reentrant where the lock is already held (write_hardware doing an echo). The
+// collector_discard() barrier drops closures from a stopped collector thread.
+template<class F> void Device::publish(F &&f)
+{
+	Tango::AutoTangoMonitor sync(this, true);
+	if (collector_discard())
+		return;
+	std::forward<F>(f)();
 }
 
 } // namespace Trescone

@@ -33,25 +33,50 @@ Device::Device(Tango::DeviceClass *cl, const char *s) : Tango::Device_6Impl(cl, 
 	}
 }
 
+// Backstop for process shutdown (§S4.4.4a): the kernel destroys the devices
+// without calling delete_device() (F9), so deinit_once()'s join never runs.
+// Here the device monitor is free, so the join lasts at most one turn. A turn
+// already in flight when the derived destructor has already run may still touch
+// the author's members (declared limitation §S4.4.4c; mitigation: the author
+// calls stop_collector() at the top of their own destructor).
+Device::~Device(void)
+{
+	stop_and_join();
+}
+
 //-----------------------------------------------------------------------------
 // Tango framework hooks: lifecycle
 //-----------------------------------------------------------------------------
 
 void Device::init_device(void)
 {
+	// in_init routes start_collector() to the armed-start path; a fresh entry
+	// disarms any period a prior (failed) attempt left behind. A failed init
+	// therefore leaves collector_armed_ms == 0: the thread is never spawned
+	// (initialize() is not reached), so "init failed ⇒ collector never ran"
+	// is structural (§S4.4.1).
+	in_init = true;
+	collector_armed_ms = 0;
 	try {
 		init();
 		initialize();
+		in_init = false;
 	}
 	catch (Tango::DevFailed &e) {
+		in_init = false;
+		collector_armed_ms = 0;
 		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true,
 				std::string("Initialization failed: ") + std::string(e.errors[0].desc));
 	}
 	catch (std::exception &e) {
+		in_init = false;
+		collector_armed_ms = 0;
 		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true,
 				std::string("Initialization failed: ") + e.what());
 	}
 	catch (...) {
+		in_init = false;
+		collector_armed_ms = 0;
 		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true,
 				"Initialization failed: unknown exception");
 	}
@@ -70,6 +95,13 @@ void Device::deinit_once(void)
 	if (!initialized)
 		return;
 	initialized = false;
+	// Ordered teardown (§S4.4.3): stop + barrier + synchronous join BEFORE the
+	// author's deinit(), so the connection is dismantled with the certainty
+	// that no collect() is still touching it. On Init/DevRestart this runs
+	// under the device monitor; a collector stuck acquiring it to publish is
+	// bounded by the monitor's own 3.2 s timeout (its AutoTangoMonitor throws
+	// API_CommandTimedOut, the loop sees the stop and exits).
+	stop_and_join();
 	try {
 		deinit();
 	}
@@ -178,8 +210,32 @@ bool Device::_requested(std::set<std::string> &attr_req)
 // State machine
 //-----------------------------------------------------------------------------
 
+// True iff the caller is the collector thread AND the stop barrier is up: a
+// publish()/set_* from a collector we have already told to stop is silently
+// dropped (§S4.4.2), so no stale value or fault survives stop_collector().
+// Outside the collector thread it is always false — a request-thread set_* or
+// publish() is never discarded.
+//
+// The stop flag is tested FIRST: collector_tid is a plain member written at
+// spawn under the device monitor, and it is read here only once the barrier is
+// up. The stop is raised under the monitor (stop_collector) or before the join
+// (stop_and_join), always after the spawn that wrote collector_tid; so any
+// caller that observes collector_stop == true under the monitor also sees the
+// established collector_tid — no torn read.
+bool Device::collector_discard(void)
+{
+	return collector_stop.load() && std::this_thread::get_id() == collector_tid;
+}
+
 void Device::set_impl(Tango::DevState st, const char *pr_func, const bool is_comm_fault, const std::string &new_status)
 {
+	// Auto-locking (F7): set_on()/set_comm_fault()/… are safe even called bare
+	// from collect(). Reentrant where the monitor is already held (skel's
+	// always_executed under the device monitor).
+	Tango::AutoTangoMonitor sync(this, true);
+	if (collector_discard())
+		return;
+
 	std::string msgtolog;
 	bool changed = false;
 
@@ -260,6 +316,124 @@ void Device::set_close(const std::string &mesg, const char *pr_func)
 }
 
 //-----------------------------------------------------------------------------
+// Collector: opt-in, lifecycle and loop
+//-----------------------------------------------------------------------------
+
+void Device::start_collector(const unsigned int period_ms)
+{
+	if (period_ms == 0)
+		throw_exception("Collector period must be greater than zero");
+
+	// Already armed, or a thread that is running (spawned and not stopped):
+	// changing the period is an explicit stop_collector() + start_collector().
+	if (collector_armed_ms > 0 || (collector_thread.joinable() && !collector_stop.load()))
+		throw_exception("Collector already armed or running");
+
+	if (in_init) {
+		collector_armed_ms = period_ms;   // armed start: spawn in initialize()
+		return;
+	}
+	if (initialized) {
+		spawn_collector(period_ms);        // post-init (e.g. a Resume command)
+		return;
+	}
+	// Constructor, or a device whose init failed: no thread may be born.
+	throw_exception("start_collector() is illegal from the constructor "
+			"or on a device whose initialization failed");
+}
+
+void Device::stop_collector(void)
+{
+	// Signal + publication barrier under the device monitor, never a join
+	// (§S4.4.2). The caller holds the monitor, so no collector publish is in
+	// flight at the barrier instant; from here every publish()/set_* coming
+	// from the collector thread is discarded. Idempotent, and disarms a
+	// collector that was only armed (initialize() then finds nothing to spawn).
+	Tango::AutoTangoMonitor sync(this, true);
+	collector_armed_ms = 0;
+	{
+		std::lock_guard<std::mutex> lk(collector_cv_mutex);
+		collector_stop.store(true);
+	}
+	collector_cv.notify_all();
+}
+
+// (Re)spawn the collector thread. A previous thread that was stopped but not
+// yet joined (restart / the bounded patho case of §S4.4.3) is joined first —
+// never deferred, or the old thread would do I/O during the new init(), and
+// never detached, or the join has no safe "after". Then the stop flag is
+// cleared, the arm consumed, and the thread registered together with its id.
+void Device::spawn_collector(const unsigned int period_ms)
+{
+	if (collector_thread.joinable())
+		collector_thread.join();
+	collector_stop.store(false);
+	collector_armed_ms = 0;
+	collector_thread = std::thread(&Device::collector_loop, this, period_ms);
+	collector_tid = collector_thread.get_id();
+}
+
+// Barrier + synchronous join, used by deinit_once() and the destructor. Unlike
+// stop_collector() this waits for full termination, so no monitor is needed to
+// close the publish window — the join is the stronger guarantee. Setting the
+// flag under collector_cv_mutex is the barrier plus the no-lost-wakeup pairing
+// with the loop's wait predicate.
+void Device::stop_and_join(void)
+{
+	{
+		std::lock_guard<std::mutex> lk(collector_cv_mutex);
+		collector_stop.store(true);
+	}
+	collector_cv.notify_all();
+	if (collector_thread.joinable())
+		collector_thread.join();
+}
+
+// The error branch of the loop (§S4.3.2), exception-safe: if the stop is
+// already up it is a no-op (the barrier discards it anyway); otherwise it
+// faults the device with comm fault set, swallowing any exception — the
+// pathological API_CommandTimedOut of §S4.4.3 must not escape the thread. The
+// loop never exits by exception.
+void Device::safe_fault(const std::string &msg)
+{
+	if (collector_stop.load())
+		return;
+	try {
+		set_impl(Tango::FAULT, __PRETTY_FUNCTION__, true, msg);
+	}
+	catch (...) {
+	}
+}
+
+void Device::collector_loop(const unsigned int period_ms)
+{
+	omni_thread::ensure_self es;   // omniORB identity for the thread's whole life (F4)
+	const auto period = std::chrono::milliseconds(period_ms);
+	auto next = std::chrono::steady_clock::now();
+	for (;;) {
+		// The kernel sets this before destroying the devices (F9): leave
+		// without calling collect() so the backstop join returns at once.
+		if (Tango::Util::instance()->is_svr_shutting_down())
+			return;
+
+		try {
+			collect();
+		}
+		catch (Tango::DevFailed &e) { safe_fault(std::string(e.errors[0].desc)); }
+		catch (std::exception &e)   { safe_fault(e.what()); }
+		catch (...)                 { safe_fault("unknown exception"); }
+
+		// Start-to-start cadence, no catch-up: a turn that overran the period
+		// makes the next one start immediately (§S3).
+		next = std::max(next + period, std::chrono::steady_clock::now());
+
+		std::unique_lock<std::mutex> lk(collector_cv_mutex);
+		if (collector_cv.wait_until(lk, next, [this] { return collector_stop.load(); }))
+			return;   // stop requested: the barrier is up, the turn's result dies here
+	}
+}
+
+//-----------------------------------------------------------------------------
 // Exceptions, sleeps, init state
 //-----------------------------------------------------------------------------
 
@@ -292,6 +466,11 @@ bool Device::is_initialized(void)
 void Device::initialize(void)
 {
 	initialized = true;
+	// Armed start (§S4.4.1): a start_collector() issued from init() only
+	// recorded the period; now that init has succeeded the thread is born, with
+	// its first collect() running right at spawn.
+	if (collector_armed_ms > 0)
+		spawn_collector(collector_armed_ms);
 }
 
 //-----------------------------------------------------------------------------

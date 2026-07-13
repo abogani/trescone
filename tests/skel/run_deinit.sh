@@ -30,7 +30,7 @@ echo "== launching server (nodb, port $PORT) =="
 "$WORK/deinit_server" TestInst -ORBendPoint giop:tcp::$PORT -nodb -dlist "$DEV" \
     >"$WORK/server.log" 2>&1 &
 SRV=$!
-trap 'kill -9 $SRV 2>/dev/null; wait $SRV 2>/dev/null; rm -rf "$WORK"' EXIT
+trap 'kill -9 $SRV 2>/dev/null || true; wait $SRV 2>/dev/null || true; rm -rf "$WORK"' EXIT
 
 for i in $(seq 1 50); do
 	if grep -q "Ready to accept request" "$WORK/server.log" 2>/dev/null; then break; fi

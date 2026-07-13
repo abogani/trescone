@@ -19,6 +19,10 @@ Skel::Skel(Tango::DeviceClass *cl, const char *s) : Device(cl, s)
 	add_attribute("Current",  READ_WRITE, &Skel::current, &Skel::is_current_allowed, {.unit="A"});
 	add_attribute("Counter",  READ,       &Skel::counter);
 
+	// A collector-covered attribute: its value comes from the collector thread
+	// (see collect()), not from a request-driven read_hardware().
+	add_attribute("Temperature", READ, &Skel::temperature, {.unit="°C"});
+
 	// A memorized attribute: the framework persists and restores its write
 	// value across restarts (native Tango, via the AttrProps memorized flag).
 	add_attribute("Setpoint", READ_WRITE, &Skel::setpoint, {.unit="A", .memorized=true});
@@ -40,9 +44,18 @@ void Skel::init(void)
 	get_property("CurrentLimit", currentlimit, 10.0);
 	INFO << "current software-limited to " << currentlimit << " A";
 
-	setpoint = 0.0;
-	counter  = 0;
+	setpoint    = 0.0;
+	counter     = 0;
+	temperature = 0.0;
 	set_on();
+
+	// Opt into the collector: refresh Temperature every second on the library
+	// thread, outside the device monitor. This is an armed start — start_collector
+	// during init() only records the period; the thread spawns once init() has
+	// succeeded. Make the period a property to configure it per device:
+	//   unsigned int period; get_property("CollectorPeriod", period, 1000u);
+	//   start_collector(period);
+	start_collector(1000);
 }
 
 void Skel::deinit(void)
@@ -58,11 +71,38 @@ void Skel::always_executed(void)
 {
 	DEBUG << "entering...";
 
-	// Refresh the reported state/status before each request is served.
-	// Drive the device state from whatever you learn about the hardware; the
-	// state setters also compose the status message.
+	// Runs under the device monitor before every request. Legitimate override
+	// even on a collector device: request-side logic with NO I/O — a plain
+	// counter and state derived from the members already in hand. The slow
+	// instrument work lives in collect(), never here.
 	counter++;
+	refresh_state();
+}
 
+void Skel::collect(void)
+{
+	DEBUG << "entering...";
+
+	// One collector turn, on the library thread, outside the device monitor:
+	// do the slow I/O first, then publish the result under the lock.
+	Tango::DevDouble t;
+	{
+		// One wire transaction under the comm lock — never held across
+		// publish()/set_*(). A shared instrument would mean a shared lock.
+		std::lock_guard<std::mutex> tx(comm_lock);
+		t = 21.0; // ...read the temperature from the slow instrument...
+	}
+
+	// One closure = one coherent batch. A good turn ends by asserting the
+	// state (refresh_state), which also clears any lingering comm fault.
+	publish([&]{ temperature = t; refresh_state(); });
+}
+
+void Skel::refresh_state(void)
+{
+	// Derive the reported state/status from the member values. No I/O here, so
+	// it is safe under the monitor (always_executed) and inside publish()
+	// (collect). The state setters also compose the status message.
 	if (current > currentlimit) {
 		set_fault("Current exceeds the configured limit");
 		return;
@@ -80,6 +120,8 @@ void Skel::read_hardware(void)
 {
 	DEBUG << "entering...";
 
+	// Request-side reads of the directly-driven attributes. Any instrument I/O
+	// here shares the wire with the collector, so it goes under comm_lock too.
 	if (is_requested("Current")) {
 		// current = ...read from hardware...
 	}
@@ -89,6 +131,8 @@ void Skel::write_hardware(void)
 {
 	DEBUG << "entering...";
 
+	// Request-side writes stay on the request thread (the collector is read
+	// only). Instrument I/O here goes under comm_lock, same wire as collect().
 	if (is_requested("Current")) {
 		// ...push `current` to hardware...
 	}

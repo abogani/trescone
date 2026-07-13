@@ -52,12 +52,15 @@ template<class T> constexpr long attribute_type_of()
 }
 
 // Marshalling between the device backing member and the Tango attribute value.
-// Every supported type except std::string is a Tango type already, so Tango
-// borrows the member itself, which outlives the request: no staging buffer,
-// and in particular no per-class staging shared across devices (a data race).
-template<class T> inline void attr_read(Tango::Attribute &att, T &val, long dim_x)
+// The member is the published truth and lives only under the device monitor;
+// the reply owns a copy. Every read hands Tango a heap copy with release=true
+// (for all types), so the member is never referenced outside the monitor and
+// the collector thread can rewrite it concurrently with an in-flight reply.
+// Cost: one allocation per attribute per read (F3: the kernel copies scalars
+// and delete-frees the temporary; the library allocates the spectrum copy).
+template<class T> inline void attr_read(Tango::Attribute &att, T &val, long)
 {
-	att.set_value(&val, dim_x);
+	att.set_value(new T(val), 1, 0, true);
 }
 
 // std::string stages through a heap copy owned by Tango (release=true): the
@@ -118,7 +121,11 @@ template<class C, class T, size_t n> class Attr<C,T[n]> : public Tango::Spectrum
 
 		void read(Tango::DeviceImpl *dev, Tango::Attribute &att) override
 		{
-			att.set_value(static_cast<C*>(dev)->*data_ptr, static_cast<long>(n));
+			// Copy the member into a heap array Tango owns (release=true), same
+			// idiom as the scalar path: the member stays monitor-private.
+			T *copy = new T[n];
+			std::copy_n(static_cast<C*>(dev)->*data_ptr, n, copy);
+			att.set_value(copy, static_cast<long>(n), 0, true);
 		}
 
 		void write(Tango::DeviceImpl *dev, Tango::WAttribute &att) override
